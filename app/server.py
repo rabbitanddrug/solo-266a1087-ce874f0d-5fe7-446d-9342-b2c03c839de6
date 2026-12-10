@@ -15,6 +15,8 @@ Endpoints (all JSON unless noted):
                                        SHA-1 verified; only spanned file
                                        slices are modified)
   GET  /torrents/<ih>/pieces/<n>       stream a verified piece
+  PUT  /magnets/<ih>                   idempotently register a magnet (pending)
+  POST /torrents/<ih>/bep9             BEP-10/BEP-9 ut_metadata frame exchange
   GET  /volume                         volume byte accounting
   GET  /health                         liveness
 """
@@ -28,8 +30,13 @@ from urllib.parse import urlsplit, unquote, parse_qs
 
 from storage import CHUNK, Store, log
 from torrentmeta import TorrentError
+import magnet
 
 MAX_TORRENT_BYTES = 32 * 1024 * 1024  # 32 MiB metainfo cap
+# Frame bodies are bounded by the metadata cap plus per-frame header slack:
+# a whole valid upload (<= 32 MiB of slices) always fits, and memory use is
+# a fixed constant rather than scaling with declared sizes or total length.
+MAX_BEP9_BYTES = 33 * 1024 * 1024
 
 
 class HttpError(Exception):
@@ -93,6 +100,10 @@ class Handler(BaseHTTPRequestHandler):
     def _dispatch(self, method):
         try:
             self._route(method)
+        except magnet.FrameError as e:
+            # protocol errors from a frame batch: close the connection so
+            # unread body bytes can never be misread as the next request
+            self._error(e.code, e.reason, offset=e.offset, close=True)
         except TorrentError as e:
             self._error(400, e.reason, offset=e.offset)
         except HttpError as e:
@@ -126,10 +137,23 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send_json(200, {"torrents": self.store.list()})
             raise HttpError(405, "method not allowed")
 
+        # ------------------------------------------------ BEP-10/9 magnets
+        if len(segs) == 2 and segs[0] == "magnets" and method == "PUT":
+            return self._put_magnet(segs[1])
+        if (len(segs) == 3 and segs[0] == "torrents"
+                and segs[2] == "bep9" and method in ("POST", "PUT")):
+            return self._post_bep9(segs[1])
+
         if len(segs) >= 2 and segs[0] == "torrents":
             ih = segs[1].lower()
             st = self.store.get(ih)
             if st is None:
+                kind, _obj = self.store.magnet_for(ih)
+                if kind == "pending":
+                    # registered for metadata, but not yet activated
+                    raise HttpError(409, "info_hash '%s' is registered via a "
+                                    "magnet but its metadata is not yet ready"
+                                    % ih, info_hash=ih, state="pending")
                 raise HttpError(404, "unknown info_hash '%s'" % ih)
             rest = segs[2:]
             if not rest and method == "GET":
@@ -223,6 +247,83 @@ class Handler(BaseHTTPRequestHandler):
                 pass
             raise
         return tmp, got
+
+    # -------------------------------------------------------------- magnets
+    def _put_magnet(self, raw_ih):
+        ih = raw_ih.lower()
+        if not magnet.valid_info_hash(ih):
+            raise HttpError(400, "invalid info_hash: expected 40 hex "
+                            "characters", info_hash=raw_ih)
+        kind, _obj, created = self.store.register_magnet(ih)
+        if kind == "active":
+            return self._send_json(200, {
+                "info_hash": ih, "state": "active", "ready": True,
+                "created": False})
+        return self._send_json(201 if created else 200, {
+            "info_hash": ih, "state": "pending", "ready": False,
+            "created": created})
+
+    def _post_bep9(self, raw_ih):
+        ih = raw_ih.lower()
+        if not magnet.valid_info_hash(ih):
+            raise HttpError(400, "invalid info_hash: expected 40 hex "
+                            "characters", info_hash=raw_ih)
+        kind, obj = self.store.magnet_for(ih)
+        if kind is None:
+            raise HttpError(404, "unknown info_hash '%s': register it with "
+                            "PUT /magnets/<ih> first" % ih, info_hash=ih)
+        cl = self._content_length()
+        if cl > MAX_BEP9_BYTES:
+            raise HttpError(413, "frame stream too large: %d bytes (max %d)"
+                            % (cl, MAX_BEP9_BYTES), close=True)
+        body = self._read_exact(cl)
+        if len(body) < cl:
+            raise HttpError(400, "request body truncated: got %d of %d bytes"
+                            % (len(body), cl), close=True)
+
+        direction = magnet.detect_direction(body)
+        if direction == "store" and kind == "active":
+            raise magnet.FrameError(
+                "data frame rejected: info_hash is already registered and "
+                "ready; only metadata requests are accepted",
+                magnet.first_data_offset(body), code=409)
+        if kind == "active":
+            out = magnet.serve_from_torrent(obj.meta, body)
+            return self._send_frames(200, out, {
+                "info_hash": ih, "state": "active", "complete": True,
+                "metadata_size": len(obj.meta.info_bytes)})
+
+        # pending magnet
+        if direction == "serve":
+            out = magnet.run_serve(obj, body)
+            return self._send_frames(200, out, {
+                "info_hash": ih, "state": "pending",
+                "complete": False})
+        result = magnet.run_store(obj, body)  # all-or-nothing; may raise
+        if result["complete"]:
+            created, _ = self.store.ingest_staged(ih)
+            out = magnet.handshake_frame(result["metadata_size"])
+            return self._send_frames(201 if created else 200, out, {
+                "info_hash": ih, "state": "active", "complete": True,
+                "metadata_size": result["metadata_size"],
+                "pieces_received": len(result["pieces"])})
+        out = magnet.handshake_frame(result["metadata_size"])
+        return self._send_frames(202, out, {
+            "info_hash": ih, "state": "pending", "complete": False,
+            "metadata_size": result["metadata_size"],
+            "pieces_received": len(result["pieces"])})
+
+    def _send_frames(self, status, frame_bytes, summary):
+        """Send a BEP-9 frame stream plus state in X- headers."""
+        self.send_response(status)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Length", str(len(frame_bytes)))
+        for key, value in summary.items():
+            self.send_header("X-Bep9-" + key.replace("_", "-").title(),
+                             str(value).lower() if isinstance(value, bool)
+                             else str(value))
+        self.end_headers()
+        self.wfile.write(frame_bytes)
 
     # ------------------------------------------------------------- torrents
     def _post_torrent(self):

@@ -60,8 +60,9 @@ class FileMeta:
 
 
 class TorrentMeta:
-    __slots__ = ("info_hash", "info_hash_hex", "name", "piece_length",
-                 "pieces", "files", "total_length", "num_pieces", "single")
+    __slots__ = ("info_hash", "info_hash_hex", "info_bytes", "name",
+                 "piece_length", "pieces", "files", "total_length",
+                 "num_pieces", "single")
 
     def piece_hash(self, index):
         return self.pieces[index * 20:(index + 1) * 20]
@@ -219,6 +220,7 @@ def parse_torrent(data):
     meta = TorrentMeta()
     meta.info_hash = hashlib.sha1(data[info.offset:info.end]).digest()
     meta.info_hash_hex = meta.info_hash.hex()
+    meta.info_bytes = bytes(data[info.offset:info.end])
     meta.name = name
     meta.piece_length = pl
     meta.pieces = pieces_b

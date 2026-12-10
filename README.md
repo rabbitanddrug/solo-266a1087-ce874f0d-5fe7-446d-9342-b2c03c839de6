@@ -29,6 +29,49 @@ python3 app/main.py --data ./data --port 8080
 | `GET /volume` | `allocated_bytes` (du-style), `apparent_bytes`, `total_length`, `budget_bytes` = 1.2×total + 4 MiB, `within_budget`. |
 | `GET /health` | Liveness. |
 
+### Magnets and BEP-10/BEP-9 (`ut_metadata`) frames
+
+| Method & path | Meaning |
+| --- | --- |
+| `PUT /magnets/<ih>` | Idempotently register info_hash `<ih>` (40 hex) as *pending*: metadata may be uploaded. `201` new pending, `200` already pending or active. |
+| `POST /torrents/<ih>/bep9` | Exchange 4-byte big-endian length-prefixed frames (length `0` = keep-alive). |
+
+While `<ih>` is pending, the read/write endpoints (`status`, `torrent`,
+`files`, `pieces`) answer `409` ("not yet ready") instead of `404`.
+Uploading a same-hash `.torrent` via `POST /torrents` activates it and
+clears the staging area.
+
+Frame rules (every rejection carries `{"error", "offset"}`, where `offset`
+is a byte position in the request body):
+
+* The first non-empty frame must be a BEP-10 extension handshake carrying
+  `m.ut_metadata` (e.g. `d1:md11:ut_metadatai1ee13:metadata_sizei1234ee`);
+  otherwise `400` ("missing handshake").
+* **Upload direction** (`msg_type` 1 frames): a data frame is
+  `{msg_type, piece, total_size}` plus exactly that 16 KiB slice (last
+  slice may be shorter). Slices are staged per request and may arrive out
+  of order and across requests, overwriting whichever slices they name.
+  Requests (`msg_type` 0) inside an upload batch are a protocol error.
+* **Serve direction** (`msg_type` 0 frames): reply is a handshake followed
+  by one data frame per requested slice (or a `msg_type` 2 rejection for an
+  out-of-range piece). A not-yet-complete magnet replies with rejections;
+  a ready torrent serves the same metadata it advertises.
+* A ready torrent rejects upload data frames with `409`.
+* When every slice is staged, the assembled metadata must SHA-1 to `<ih>`
+  (`409` on mismatch) and parse as canonical BEP-3 `info` (`400` with a
+  metadata-relative offset on non-canonical bencode/illegal paths/etc.).
+  Only then is the torrent activated and the staging area cleared.
+* Any bad frame — truncated length/frame, trailing bytes, length conflict,
+  out-of-range piece, bad `msg_type`, non-handshake first frame — rejects
+  the **whole batch** (`400`) and rolls the staging area back to its last
+  acknowledged state. The daemon stays resident.
+* Responses are frame streams with the outcome in `X-Bep9-*` headers
+  (`State`, `Complete`, `Metadata-Size`, `Pieces-Received`). Upload batches
+  return `202` while incomplete and `201` on activation.
+* Slices are staged as one file per piece (`fsync`+rename), so memory is
+  independent of the declared `metadata_size` (capped at 32 MiB) and of
+  the torrent's payload length; exports stream fixed-size buffers.
+
 File paths are torrent-relative, including the root name:
 `/torrents/<ih>/files/demo-pack/data/blob.bin` for multi-file torrents,
 `/torrents/<ih>/files/single.bin` for single-file ones.
@@ -76,15 +119,26 @@ touches existing state and never stops the daemon.
 
 ## Samples & tests
 
-* `samples/valid/` — a single-file and a multi-file torrent plus payloads.
+* `samples/valid/` — a single-file and a multi-file torrent plus payloads,
+  a `large.torrent` whose `info` dictionary spans five 16 KiB ut_metadata
+  slices (three for its metadata slices plus index), and `.info_hash` files.
 * `samples/bad_torrents/` — one `.torrent` per rejection class above.
 * `samples/bad_pieces/` — corrupt / short / over-long pieces and a
   bad-block variant of `demo-pack/data/blob.bin`.
+* `samples/bep9/` and `samples/large/bep9/` — valid and bad ut_metadata
+  frame streams: handshake+data (in order, reversed, split across
+  requests, with keep-alives) and one stream per bad-frame class
+  (missing handshake, half length prefix, truncated frame, trailing
+  payload, out-of-range piece, unknown `msg_type`, `total_size` conflict,
+  short slice, malformed handshake, wrong SHA-1).
 * `tools/make_samples.py` — regenerates everything deterministically.
 * `tools/e2e_test.py` — spawns the real server and checks registration,
   rejection offsets, bad-block upload + piece repair, exports and
-  re-import, `kill -9` recovery, slow-pull concurrency, and the volume
-  budget:
+  re-import, `kill -9` recovery, slow-pull concurrency, the volume
+  budget, and the full magnet/BEP-9 flow (registration, 409 while
+  pending, every bad-frame class with offset, out-of-order reassembly,
+  SHA-1 + canonical-info gates, activation, serve direction, replay of
+  the exported stream, restart persistence, and concurrency):
 
 ```sh
 python3 tools/make_samples.py
@@ -96,6 +150,7 @@ python3 tools/e2e_test.py
 ```
 app/bencode.py      strict canonical bencode parser (iterative, offsets)
 app/torrentmeta.py  BEP-3 metainfo validation
+app/magnet.py       BEP-10 handshake + BEP-9 frame planning and staging
 app/storage.py      volume layout, crash-safe commits, startup recovery
 app/server.py       HTTP API (ThreadingHTTPServer)
 app/main.py         entry point

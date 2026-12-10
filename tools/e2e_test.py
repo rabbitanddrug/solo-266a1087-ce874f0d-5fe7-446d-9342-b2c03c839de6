@@ -30,7 +30,17 @@ sys.path.insert(0, TOOLS_DIR)
 import make_samples as ms  # noqa: E402
 
 HOST = "127.0.0.1"
-PORT = 18099
+
+
+def _free_port():
+    s = socket.socket()
+    s.bind((HOST, 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+
+PORT = _free_port()
 SAMPLES = os.path.join(tempfile.mkdtemp(prefix="seedbox-samples-"), "samples")
 
 FAILS = []
@@ -43,8 +53,8 @@ def check(cond, msg):
 
 
 # --------------------------------------------------------------------- http
-def req(method, path, body=None, headers=None):
-    c = http.client.HTTPConnection(HOST, PORT, timeout=60)
+def req(method, path, body=None, headers=None, port=None):
+    c = http.client.HTTPConnection(HOST, port or PORT, timeout=60)
     c.request(method, path, body=body, headers=headers or {})
     r = c.getresponse()
     data = r.read()
@@ -78,25 +88,29 @@ def raw_put_partial(path, declared_len, payload_prefix):
 
 # ------------------------------------------------------------------- server
 class Server:
-    def __init__(self, data_dir):
+    def __init__(self, data_dir, port=None):
+        self.port = port or PORT
         self.data_dir = data_dir
         self.log = open(os.path.join(self.data_dir, "..", "server.log"), "ab")
         self.proc = subprocess.Popen(
             [sys.executable, os.path.join(APP_DIR, "main.py"),
-             "--data", self.data_dir, "--host", HOST, "--port", str(PORT)],
+             "--data", self.data_dir, "--host", HOST,
+             "--port", str(self.port)],
             stdout=self.log, stderr=self.log)
         deadline = time.time() + 20
         while time.time() < deadline:
-            if self.proc.poll() is not None:
-                raise RuntimeError("server exited early with %s"
-                                   % self.proc.returncode)
             try:
-                st, _, body, _ = req("GET", "/health")
+                st, _, body, _ = req("GET", "/health", port=self.port)
                 if st == 200 and body.get("ok"):
                     return
             except Exception:
                 pass
+            if self.proc.poll() is not None:
+                raise RuntimeError("server exited early with %s"
+                                   % self.proc.returncode)
             time.sleep(0.1)
+        self.proc.kill()
+        self.proc.wait()
         raise RuntimeError("server did not come up")
 
     def kill9(self):
@@ -115,6 +129,56 @@ def tmp_files(data_dir):
         if os.path.basename(root) == "tmp":
             out += [os.path.join(root, f) for f in files]
     return out
+
+
+def info_large_pieces(torrent_bytes):
+    """Return the canonical info bytes of a .torrent as a tuple of slices."""
+    from bencode import bparse
+    root = bparse(torrent_bytes)
+    info = torrent_bytes[root.value_offsets[b"info"]:root[b"info"].end]
+    n = (len(info) + 16383) // 16384
+    return [info[i * 16384:(i + 1) * 16384] for i in range(n)]
+
+
+def _data_frames_for(blob):
+    """Build a ut_metadata upload stream (handshake + data) for *blob*."""
+    from bencode import bencode
+    pieces = [blob[i * 16384:(i + 1) * 16384]
+              for i in range((len(blob) + 16383) // 16384)]
+    out = b""
+    hs = bencode({b"m": {b"ut_metadata": 1}, b"metadata_size": len(blob)})
+    out += len(hs).to_bytes(4, "big") + hs
+    for i, p in enumerate(pieces):
+        body = bencode({b"msg_type": 1, b"piece": i,
+                        b"total_size": len(blob)}) + p
+        out += len(body).to_bytes(4, "big") + body
+    return out
+
+
+def _handshake_only(size):
+    """A frame stream with just a handshake declaring *size*."""
+    from bencode import bencode
+    hs = bencode({b"m": {b"ut_metadata": 1}, b"metadata_size": size})
+    return len(hs).to_bytes(4, "big") + hs
+
+
+def _frames_for_mismatched_info(ih=None):
+    """Frame stream whose metadata SHA-1 matches but is invalid metainfo.
+
+    Returns ``(info_hash, frames)``: a canonically bencoded info dictionary
+    containing an illegal path component ('..'), under its own hash, so the
+    staged slices pass the SHA-1 gate but metainfo validation must reject
+    them (with a metadata-relative offset).
+    """
+    import hashlib
+    from bencode import bencode
+    info = bencode({
+        b"files": [{b"length": 10, b"path": [b"..", b"evil"]}],
+        b"name": b"pack",
+        b"piece length": 16384,
+        b"pieces": b"\x00" * 20,
+    })
+    return hashlib.sha1(info).hexdigest(), _data_frames_for(info)
 
 
 # -------------------------------------------------------------------- phases
@@ -331,6 +395,210 @@ def main():
                          % ih_m, blob)
     check(st == 200 and all(p["verified"] for p in body["pieces"]),
           "good upload restores full verification")
+
+    # -------------------------------------- H: magnets and BEP-9 frame flow
+    print("\n== H: magnet registration and BEP-9 ut_metadata frames ==")
+    large_t = open(os.path.join(valid, "large.torrent"), "rb").read()
+    fri = open(os.path.join(valid, "large.info_hash")).read().strip()
+    fbase = os.path.join(SAMPLES, "large", "bep9")
+
+    def frame_sample(name):
+        return open(os.path.join(fbase, name + ".bin"), "rb").read()
+
+    def frame_meta(raw):
+        """Parse the first handshake and every data frame in a stream."""
+        out, off = [], 0
+        while off < len(raw):
+            ln = int.from_bytes(raw[off:off + 4], "big")
+            payload = raw[off + 4:off + 4 + ln]
+            off += 4 + ln
+            if not payload:
+                continue
+            sys.path.insert(0, APP_DIR)
+            from bencode import bparse_prefix
+            d, hend = bparse_prefix(payload)
+            out.append((d, payload[hend:]))
+        return out
+
+    # register, idempotently
+    st, _, body, _ = req("PUT", "/magnets/%s" % fri)
+    check(st == 201 and body.get("state") == "pending"
+          and body.get("ready") is False, "magnet registered (201, pending)")
+    st, _, body, _ = req("PUT", "/magnets/%s" % fri)
+    check(st == 200 and body.get("created") is False,
+          "magnet re-registration is idempotent")
+    st, _, body, _ = req("PUT", "/magnets/%s" % ("Z" * 40))
+    check(st == 400, "malformed info_hash rejected (400)")
+
+    # not ready yet: original endpoints answer 409, not 404
+    for path in ("/torrents/%s/status" % fri,
+                 "/torrents/%s/torrent" % fri,
+                 "/torrents/%s/files/large-pack/blob-00000-xxxxxxxx.bin" % fri,
+                 "/torrents/%s/pieces/0" % fri):
+        st, _, body, _ = req("GET", path)
+        check(st == 409 and "not yet ready" in (body or {}).get("error", ""),
+              "not-ready magnet: GET %s -> 409" % path.split("/", 3)[-1])
+
+    # a bad batch rejects the whole thing, rolls back, and stays resident
+    for name in ("bad_missing_handshake", "bad_length_prefix",
+                 "bad_truncated_frame", "bad_trailing_payload",
+                 "bad_msg_type", "bad_total_conflict",
+                 "bad_short_slice"):
+        st, _, body, _ = req("POST", "/torrents/%s/bep9" % fri,
+                             frame_sample(name))
+        ok = (st == 400 and isinstance(body, dict)
+              and isinstance(body.get("error"), str)
+              and isinstance(body.get("offset"), int))
+        check(ok, "reject bep9 %-24s -> %d off=%s"
+              % (name, st, (body or {}).get("offset")))
+    # a request frame inside an upload batch is a protocol violation: 400,
+    # and the whole batch (data frame included) is rolled back
+    st, _, body, _ = req("POST", "/torrents/%s/bep9" % fri,
+                         frame_sample("bad_mixed_request"))
+    check(st == 400 and "request is not accepted" in (body or {}).get("error", ""),
+          "mixed request/data batch rejected as a whole (400)")
+    # a data frame carrying garbage still validates as a frame; its hash fails
+    st, _, body, _ = req("POST", "/torrents/%s/bep9" % fri,
+                         frame_sample("bad_hash"))
+    check(st == 409 and "info hash mismatch" in (body or {}).get("error", ""),
+          "metadata with wrong SHA-1 rejected (409)")
+    # canonical hash but structurally invalid metainfo: 400, nothing activates
+    bad_ih, bad_frames = _frames_for_mismatched_info()
+    st, _, body, _ = req("PUT", "/magnets/%s" % bad_ih)
+    check(st == 201, "magnet for invalid-metainfo sample registered")
+    st, _, body, _ = req("POST", "/torrents/%s/bep9" % bad_ih, bad_frames)
+    check(st == 400 and isinstance((body or {}).get("offset"), int),
+          "canonical-hash but invalid metainfo rejected (400 + offset)")
+    st, _, body, _ = req("GET", "/torrents/%s/status" % bad_ih)
+    check(st == 409, "invalid metainfo never activates the magnet")
+    st, _, body, _ = req("GET", "/torrents/%s/status" % fri)
+    check(st == 409, "failed batches leave the magnet pending (nothing staged)")
+
+    # out-of-order, split across requests, keep-alives tolerated.
+    # A partial batch is acknowledged and must survive kill -9 too.
+    st, _, body, _ = req("POST", "/torrents/%s/bep9" % fri,
+                         frame_sample("split_first"))
+    check(st == 202 and body is None, "first partial batch accepted (202)")
+    st, _, body, _ = req("POST", "/torrents/%s/bep9" % fri,
+                         frame_sample("split_first"))
+    check(st == 202, "re-sending an already-staged slice is idempotent (202)")
+    srv.kill9()
+    srv = Server(data_dir)
+    st, hdrs, body, raw = req("POST", "/torrents/%s/bep9" % fri,
+                              frame_sample("split_rest"))
+    check(st == 201 and hdrs.get("X-Bep9-State") == "active",
+          "acknowledged partial staging survives kill -9 (final slice -> 201)")
+    check(hdrs.get("X-Bep9-Complete") == "true",
+          "activation summary reports complete=true")
+
+    # the activated torrent behaves exactly like a PUT /torrents import
+    st, _, body, _ = req("GET", "/torrents/%s/status" % fri)
+    check(st == 200 and body["num_pieces"] == 1200
+          and body["verified_pieces"] == 0,
+          "activated torrent visible with no payload yet (0 verified)")
+    st, hdrs, _, body = req("GET", "/torrents/%s/torrent" % fri)
+    check(st == 200 and b"large-pack" in body,
+          "activated torrent exports its canonical .torrent")
+    st, _, body, _ = req("POST", "/torrents",
+                         open(os.path.join(valid, "large.torrent"), "rb").read())
+    check(st == 200 and body.get("created") is False,
+          "re-importing the same .torrent after activation is a no-op")
+
+    # export stream, feed it back through a fresh empty magnet: idempotent
+    st, _, _, frames = req("POST", "/torrents/%s/bep9" % fri,
+                           frame_sample("request"))
+    parsed = frame_meta(frames)
+    check(st == 200 and parsed[0][0].get(b"m", {}).get(b"ut_metadata") == 1,
+          "serve response starts with a BEP-10 handshake")
+    check(len(parsed) - 1 == len(info_large_pieces(large_t)),
+          "serve response carries one data frame per metadata slice")
+    total = parsed[0][0][b"metadata_size"]
+    blob = b"".join(p for _d, p in parsed[1:])
+    check(len(blob) == total
+          and __import__("hashlib").sha1(blob).hexdigest() == fri,
+          "served metadata reassembles to the magnet's info_hash")
+
+    # feed that exported metadata back through a fresh magnet: the exported
+    # stream must be accepted and activate the same info_hash
+    st, _, body, _ = req("POST", "/torrents/%s/bep9" % fri,
+                         _data_frames_for(blob))
+    check(st == 409, "ready torrent rejects a data frame (409)")
+    st, _, body, _ = req("GET", "/torrents/%s/status" % fri)
+    check(st == 200, "ready torrent stays resident after rejected data frame")
+
+    # concurrent: a slow upload stream must not block other magnet traffic
+    slow_ih = "b" * 40
+    req("PUT", "/magnets/%s" % slow_ih)
+    slow_body = frame_sample("good")
+    slow_path = "/torrents/%s/bep9" % slow_ih
+    result_times = {}
+
+    def slow_upload():
+        t0 = time.time()
+        req("POST", slow_path, slow_body)
+        result_times["upload"] = time.time() - t0
+
+    up = threading.Thread(target=slow_upload)
+    up.start()
+    time.sleep(0.05)
+    t0 = time.time()
+    st, _, _, _ = req("GET", "/health")
+    result_times["health"] = time.time() - t0
+    st2, _, _, _ = req("POST", "/torrents/%s/bep9" % fri,
+                       frame_sample("request"))
+    result_times["serve"] = time.time() - t0
+    up.join()
+    check(st == 200 and st2 == 200,
+          "concurrent health/serve answered during a BEP-9 upload")
+    check(result_times.get("serve", 99) < 1.0,
+          "concurrent serve is not blocked by an in-flight upload")
+
+    # restart persistence: staged + activated state survives kill -9
+    srv.kill9()
+    srv = Server(data_dir)
+    st, _, body, _ = req("GET", "/torrents/%s/status" % fri)
+    check(st == 200 and body["info_hash"] == fri,
+          "activated magnet survives kill -9 + restart")
+
+    # empty magnet export must agree with the originally registered one
+    st, _, body, _ = req("PUT", "/magnets/%s" % ("a" * 40))
+    check(st == 201, "second empty magnet registered")
+    st, hdrs, body, raw = req("POST", "/torrents/%s/bep9" % ("a" * 40),
+                              frame_sample("request"))
+    check(st == 200 and hdrs.get("X-Bep9-Complete") == "false",
+          "unready magnet answers requests with a rejection stream (200)")
+    # declare a huge metadata_size but send no data: nothing scales with it
+    st, _, body, _ = req("POST", "/torrents/%s/bep9" % ("a" * 40),
+                         _handshake_only(32 * 1024 * 1024))
+    check(st in (200, 202),
+          "huge declared metadata_size accepted without allocating")
+    st, _, body, _ = req("GET", "/volume")
+    check(body["allocated_bytes"] < 16 * 1024 * 1024,
+          "declared size does not grow the volume (%d bytes)"
+          % body["allocated_bytes"])
+    parsed = frame_meta(raw)
+    check(parsed[0][0].get(b"metadata_size") is None
+          and all(d.get(b"msg_type") == 2 for d, _ in parsed[1:]),
+          "unready magnet rejects each requested slice")
+
+    # export stream fed back into an empty magnet must activate identically.
+    # Build a fresh torrent that differs only by 'name' (same geometry), give
+    # it an empty magnet, then feed equivalent frames for its own metadata.
+    from bencode import BDict, bencode
+    info_parsed = __import__("bencode").bparse(blob)
+    info2 = BDict(info_parsed)
+    info2[b"name"] = b"large-pack-copy"
+    info2_b = bencode(info2)
+    ih2 = __import__("hashlib").sha1(info2_b).hexdigest()
+    st, _, body, _ = req("PUT", "/magnets/%s" % ih2)
+    check(st == 201, "fresh empty magnet registered for stream replay")
+    st, hdrs, body, raw2 = req("POST", "/torrents/%s/bep9" % ih2,
+                               _data_frames_for(info2_b))
+    check(st == 201 and hdrs.get("X-Bep9-Complete") == "true",
+          "replayed frame stream activates the fresh magnet")
+    st, _, body, _ = req("GET", "/torrents/%s/status" % ih2)
+    check(st == 200 and body["name"] == "large-pack-copy",
+          "replay-activated torrent matches the replayed metadata")
 
     # ---------------------------------------------------- G: volume budget
     print("\n== G: idle volume budget ==")

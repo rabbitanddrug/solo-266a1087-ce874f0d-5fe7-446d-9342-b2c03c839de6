@@ -209,6 +209,132 @@ def bad_block_blob():
     return bytes(blob)
 
 
+# ------------------------------------------------------- BEP-9 frame samples
+def info_bytes_of(torrent_bytes):
+    """Return the canonical ``info`` dictionary bytes from a .torrent."""
+    from bencode import bparse
+    root = bparse(torrent_bytes)
+    return torrent_bytes[root.value_offsets[b"info"]:root[b"info"].end]
+
+
+def _frame(payload):
+    return len(payload).to_bytes(4, "big") + payload
+
+
+def _hs(size):
+    from bencode import bencode as b
+    return _frame(b({b"m": {b"ut_metadata": 1}, b"metadata_size": size}))
+
+
+def _data(piece, total, blob):
+    from bencode import bencode as b
+    start = piece * PIECE_LEN
+    return _frame(b({b"msg_type": 1, b"piece": piece, b"total_size": total})
+                  + blob[start:start + PIECE_LEN])
+
+
+def _req(piece):
+    from bencode import bencode as b
+    return _frame(b({b"msg_type": 0, b"piece": piece}))
+
+
+def bep9_frames(torrent_bytes, info_body=None):
+    """Return named ut_metadata frame streams for *torrent_bytes*.
+
+    The metadata is the torrent's canonical ``info`` dictionary, sliced into
+    16 KiB ut_metadata pieces (one or more slices, depending on size).
+    *info_body* overrides the extracted info bytes when the caller built
+    the info dictionary separately.
+    """
+    from bencode import bencode as b
+    info = info_body if info_body is not None else info_bytes_of(torrent_bytes)
+    size = len(info)
+    total_pieces = max(1, (size + PIECE_LEN - 1) // PIECE_LEN)
+    last = total_pieces - 1
+    reqs = _hs(size) + b"".join(_req(i) for i in range(total_pieces))
+    good = _hs(size) + b"".join(_data(i, size, info)
+                                for i in range(total_pieces))
+    reversed_ = _hs(size) + b"".join(_data(i, size, info)
+                                     for i in range(last, -1, -1))
+    split_first = _hs(size) + b"".join(_data(i, size, info) for i in range(last))
+    split_rest = _hs(size) + _data(last, size, info)
+    keepalive = (_hs(size) + _frame(b"")
+                 + b"".join(_data(i, size, info) for i in range(total_pieces))
+                 + _frame(b""))
+    # A conflicting total_size on a later slice (piece index still valid).
+    other = size + 5000
+    bad_total = (_hs(size) + _data(0, size, info)
+                 + _frame(b({b"msg_type": 1, b"piece": 1,
+                             b"total_size": other})
+                          + info[PIECE_LEN:2 * PIECE_LEN]))
+    if size > PIECE_LEN:
+        bad_hash = b"".join(
+            _frame(b({b"msg_type": 1, b"piece": i, b"total_size": size})
+                   + b"\x00" * min(PIECE_LEN, size - i * PIECE_LEN))
+            for i in range(total_pieces))
+        bad_hash = _hs(size) + bad_hash
+        bad_short = _hs(size) + _frame(
+            b({b"msg_type": 1, b"piece": 0, b"total_size": size}) + b"x" * 10)
+    else:
+        bad_hash = _hs(size) + _frame(
+            b({b"msg_type": 1, b"piece": 0, b"total_size": size})
+            + b"\x00" * size)
+        bad_short = _hs(size) + _frame(
+            b({b"msg_type": 1, b"piece": 0, b"total_size": size}) + b"x" * 10)
+    return {
+        "info": info, "size": size, "npieces": total_pieces,
+        "request": reqs,
+        "good": good,
+        "reversed": reversed_,
+        "split_first": split_first,
+        "split_rest": split_rest,
+        "keepalive": keepalive,
+        # --- bad frames: each must be rejected with reason + offset
+        "bad_missing_handshake": _data(0, size, info),
+        "bad_length_prefix": b"\x00\x00",
+        "bad_truncated_frame": good[:-10],
+        "bad_trailing_payload": _frame(b({b"msg_type": 0, b"piece": 0})
+                                       + b"EXTRA"),
+        "bad_piece_index": _hs(size) + _req(5),
+        "bad_msg_type": _hs(size) + _frame(b({b"msg_type": 9, b"piece": 0})),
+        "bad_total_conflict": bad_total,
+        "bad_short_slice": bad_short,
+        "bad_handshake_shape": _frame(b({b"m": {b"ut_metadata": 1}})
+                                      + b"junk") + _data(0, size, info),
+        "bad_mixed_request": _hs(size) + _data(0, size, info) + _req(1),
+        "bad_hash": bad_hash,
+    }
+
+
+def make_large_torrent(n_files=1200, file_len=1):
+    """A valid multi-file torrent whose ``info`` dictionary exceeds 16 KiB.
+
+    Metadata for this torrent is three ut_metadata slices, so the sample
+    frame streams exercise real multi-piece out-of-order reassembly.
+    """
+    files = [{b"length": file_len,
+              b"path": [b"blob-%05d-%s.bin" % (i, b"x" * 8)]}
+             for i in range(n_files)]
+    total = n_files * file_len
+    pieces = b"".join(
+        hashlib.sha1(bytes([i % 256]) * file_len).digest()
+        for i in range(n_files))
+    info = {b"name": b"large-pack", b"piece length": file_len,
+            b"files": files, b"pieces": pieces}
+    body = bencode(info)  # info only, for the metadata stream
+    return bencode({b"announce": b"http://tracker.example/announce",
+                    b"info": info}), body
+
+
+def write_bep9_samples(out_dir, torrent_bytes, info_body=None):
+    d = os.path.join(out_dir, "bep9")
+    os.makedirs(d, exist_ok=True)
+    for name, blob in bep9_frames(torrent_bytes, info_body).items():
+        if isinstance(blob, bytes):
+            _w(os.path.join(d, "%s.bin" % name), blob)
+    return d
+
+
 # ------------------------------------------------------------------- main
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
@@ -235,6 +361,17 @@ def main(argv=None):
     for name, data in bad_pieces().items():
         _w(os.path.join(badp, name), data)
     _w(os.path.join(badp, "multi_blob_badblocks.bin"), bad_block_blob())
+    write_bep9_samples(out_dir, single_t)
+    large_t, large_info = make_large_torrent()
+    lop = os.path.join(valid, "large.torrent")
+    _w(lop, large_t)
+    write_bep9_samples(os.path.join(out_dir, "large"), large_t, large_info)
+    _w(os.path.join(valid, "large.info_hash"),
+       hashlib.sha1(large_info).hexdigest().encode())
+    info_hash = hashlib.sha1(info_bytes_of(single_t)).hexdigest()
+    _w(os.path.join(valid, "single.info_hash"), info_hash.encode())
+    info_hash_m = hashlib.sha1(info_bytes_of(multi_t)).hexdigest()
+    _w(os.path.join(valid, "multi.info_hash"), info_hash_m.encode())
 
     print("samples written to %s" % os.path.abspath(out_dir))
 

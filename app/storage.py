@@ -31,6 +31,7 @@ import threading
 import time
 import uuid
 
+from magnet import MagnetStaging
 from torrentmeta import parse_torrent
 
 CHUNK = 1 << 18  # 256 KiB streaming buffer
@@ -346,10 +347,27 @@ class Store:
         os.makedirs(self.tdir, exist_ok=True)
         self.lock = threading.Lock()
         self.torrents = {}  # info_hash_hex -> TorrentStore
+        self.pending = {}   # info_hash_hex -> MagnetStaging
         self._load_all()
 
     # -------------------------------------------------------------- startup
     def _load_all(self):
+        mroot = self.magnets_dir()
+        os.makedirs(mroot, exist_ok=True)
+        for name in sorted(os.listdir(mroot)):
+            path = os.path.join(mroot, name)
+            if name.startswith(".tmp-"):
+                shutil.rmtree(path, ignore_errors=True)
+                continue
+            if not os.path.isdir(path):
+                continue
+            try:
+                stg = MagnetStaging.load(path, name)
+            except Exception as e:  # keep the daemon resident on corruption
+                log("WARNING: not loading magnet staging %s: %s" % (name, e))
+                shutil.rmtree(path, ignore_errors=True)
+                continue
+            self.pending[name] = stg
         for name in sorted(os.listdir(self.tdir)):
             path = os.path.join(self.tdir, name)
             if name.startswith(".tmp-") or name.endswith(".tmp"):
@@ -413,6 +431,9 @@ class Store:
             store.commit_state_locked()
 
         self.torrents[name] = store
+        stg = self.pending.pop(name, None)
+        if stg is not None:
+            shutil.rmtree(stg.dir, ignore_errors=True)
         log("loaded torrent %s (%d pieces, %d verified)"
             % (name, meta.num_pieces, store.verified_count()))
 
@@ -422,32 +443,114 @@ class Store:
         meta = parse_torrent(raw)  # raises TorrentError before any disk write
         ih = meta.info_hash_hex
         with self.lock:
-            existing = self.torrents.get(ih)
-            if existing is not None:
-                return existing.meta, False
-            tdir = os.path.join(self.tdir, ih)
-            if os.path.exists(tdir):
-                # was skipped as corrupt at startup; replace it
-                shutil.rmtree(tdir, ignore_errors=True)
-            staging = os.path.join(self.tdir, ".tmp-" + uuid.uuid4().hex)
-            os.makedirs(os.path.join(staging, "data"))
-            os.makedirs(os.path.join(staging, "tmp"))
-            _atomic_write(os.path.join(staging, "torrent"), raw)
-            store = TorrentStore(
-                staging, meta, bytearray(meta.num_pieces),
-                [FileRec() for _ in meta.files])
-            _atomic_write(os.path.join(staging, "state.json"),
-                          store.state_bytes())
-            os.rename(staging, tdir)
-            _fsync_dir(self.tdir)
-            store.dir = tdir
-            self.torrents[ih] = store
-            log("registered torrent %s (%s, %d bytes, %d pieces)"
-                % (ih, meta.name, meta.total_length, meta.num_pieces))
-            return meta, True
+            return self._register_locked(raw, meta)
 
+    def _register_locked(self, raw, meta=None):
+        """Register under an already-held Store lock."""
+        if meta is None:
+            meta = parse_torrent(raw)
+        ih = meta.info_hash_hex
+        existing = self.torrents.get(ih)
+        if existing is not None:
+            return existing.meta, False
+        tdir = os.path.join(self.tdir, ih)
+        if os.path.exists(tdir):
+            # was skipped as corrupt at startup; replace it
+            shutil.rmtree(tdir, ignore_errors=True)
+        staging = os.path.join(self.tdir, ".tmp-" + uuid.uuid4().hex)
+        os.makedirs(os.path.join(staging, "data"))
+        os.makedirs(os.path.join(staging, "tmp"))
+        _atomic_write(os.path.join(staging, "torrent"), raw)
+        store = TorrentStore(
+            staging, meta, bytearray(meta.num_pieces),
+            [FileRec() for _ in meta.files])
+        _atomic_write(os.path.join(staging, "state.json"),
+                      store.state_bytes())
+        os.rename(staging, tdir)
+        _fsync_dir(self.tdir)
+        store.dir = tdir
+        self.torrents[ih] = store
+        # a same-hash magnet's staging area is obsolete once activated by
+        # uploading the .torrent itself
+        old = self.pending.pop(ih, None)
+        if old is not None:
+            shutil.rmtree(old.dir, ignore_errors=True)
+        log("registered torrent %s (%s, %d bytes, %d pieces)"
+            % (ih, meta.name, meta.total_length, meta.num_pieces))
+        return meta, True
+
+    def magnets_dir(self):
+        return os.path.join(self.dir, "magnets")
+
+    def pending_snapshot(self):
+        with self.lock:
+            return list(self.pending.values())
+
+    # --------------------------------------------------------- magnets/BEP-9
     def get(self, info_hash_hex):
         return self.torrents.get(info_hash_hex)
+
+    def magnet_for(self, ih):
+        """Return the registry entry for *ih*: a torrent or a pending magnet."""
+        with self.lock:
+            st = self.torrents.get(ih)
+            if st is not None:
+                return ("active", st)
+            stg = self.pending.get(ih)
+            if stg is not None:
+                return ("pending", stg)
+            return (None, None)
+
+    def register_magnet(self, ih):
+        """Idempotently reserve *ih* for metadata upload.
+
+        Returns ``(state, obj, created)`` where state is 'active' or
+        'pending'.  Re-registering never disturbs staged bytes.
+        """
+        with self.lock:
+            if ih in self.torrents:
+                return "active", self.torrents[ih], False
+            stg = self.pending.get(ih)
+            if stg is not None:
+                return "pending", stg, False
+            staging = os.path.join(self.magnets_dir(), ".tmp-" + uuid.uuid4().hex)
+            stg = MagnetStaging(staging, ih)
+            stg.ensure_dirs()
+            stg.save_locked()
+            os.rename(staging, os.path.join(self.magnets_dir(), ih))
+            _fsync_dir(self.magnets_dir())
+            stg.dir = os.path.join(self.magnets_dir(), ih)
+            self.pending[ih] = stg
+            log("registered magnet %s (awaiting metadata)" % ih)
+            return "pending", stg, True
+
+    def ingest_staged(self, ih):
+        """Activate a fully staged pending magnet.
+
+        Returns ``(created, complete)``.  Validation errors (``FrameError``
+        for the hash/length, ``TorrentError`` for non-canonical or invalid
+        metainfo) propagate: a bad batch never activates anything.
+        """
+        with self.lock:
+            if ih in self.torrents:
+                return False, True
+            stg = self.pending.get(ih)
+            if stg is None:
+                raise KeyError(ih)
+            with stg.lock:
+                stg.ensure_dirs()
+                if not stg.is_complete_locked():
+                    return False, False
+                info = stg.assemble_locked()
+            from magnet import validate_info
+            validate_info(info, ih)  # HashMismatch / TorrentError
+            raw = b"d4:info" + info + b"e"
+            _meta, created = self._register_locked(raw)
+            if created:
+                old = self.pending.pop(ih, None)
+                if old is not None:
+                    shutil.rmtree(old.dir, ignore_errors=True)
+            return created, True
 
     def list(self):
         out = []
@@ -482,9 +585,15 @@ class Store:
                 apparent += s.st_size
         total = sum(st.meta.total_length for st in self.torrents.values())
         budget = int(total * 1.2) + 4 * 1024 * 1024
+        pending_bytes = 0
+        for stg in self.pending_snapshot():
+            pending_bytes += stg.staged_bytes()
+        # staged metadata is transient; widen the budget floor by its size
+        budget += pending_bytes
         return {
             "allocated_bytes": allocated,
             "apparent_bytes": apparent,
+            "pending_metadata_bytes": pending_bytes,
             "total_length": total,
             "budget_bytes": budget,
             "within_budget": allocated <= budget,

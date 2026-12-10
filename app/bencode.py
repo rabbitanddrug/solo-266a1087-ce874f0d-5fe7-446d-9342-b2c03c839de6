@@ -85,6 +85,21 @@ def bparse(data):
     Returns the value (int / bytes / BList / BDict) or raises BencodeError
     with .reason and .offset.
     """
+    value = _parse(data, False)
+    return value
+
+
+def bparse_prefix(data):
+    """Parse one canonical bencoded value at the start of *data*.
+
+    Returns ``(value, end)`` where *end* is the byte offset just past the
+    value; trailing bytes are left for the caller.  Used for protocol
+    frames whose bencoded header is followed by raw payload bytes.
+    """
+    return _parse(data, True)
+
+
+def _parse(data, allow_trailing):
     n = len(data)
     if n == 0:
         raise BencodeError("empty input: a torrent must start with 'd'", 0)
@@ -116,6 +131,8 @@ def bparse(data):
                 raise BencodeError("unexpected end of input (truncated)", n)
             break
         if not stack and have_root:
+            if allow_trailing:
+                break
             raise BencodeError("trailing bytes after top-level value", pos)
         c = data[pos]
         if c == 0x65:  # 'e'
@@ -176,6 +193,8 @@ def bparse(data):
             raise BencodeError(
                 "invalid token byte 0x%02x (a torrent must start with 'd')" % c
                 if pos == 0 else "invalid token byte 0x%02x" % c, pos)
+    if allow_trailing:
+        return root, pos
     return root
 
 
